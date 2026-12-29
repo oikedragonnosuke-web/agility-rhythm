@@ -11,7 +11,7 @@
   #app { position: fixed; inset: 0; }
   #stage { position: absolute; inset: 0; overflow: hidden; background: #10141f; }
   #cam { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
-    transform: scaleX(-1); opacity: .6; display: none; }
+    transform: scaleX(-1) scale(1.12); opacity: .6; display: none; will-change: transform; }
   #lanes { position: absolute; inset: 0; display: flex; }
   .lane { flex: 1; position: relative; border-left: 1px solid rgba(255,255,255,.18);
     background: linear-gradient(to bottom, rgba(255,255,255,.02), rgba(255,255,255,.09));
@@ -243,16 +243,52 @@ $("start").addEventListener("click", async () => {
   loop();
 });
 
-/* カメラ判定: MediaPipe Pose Landmarker（無料・端末内処理） */
+/* カメラ判定: MediaPipe Pose Landmarker（無料・端末内処理）
+   手ブレ補正を強めに入れる:
+   1) 足の位置は画面の絶対座標ではなく、腰の中心からの相対位置で見る
+      （カメラが揺れると腰も足も一緒に動くので、相対なら揺れが消える）
+   2) 腰の幅で割って距離の変化も吸収する
+   3) One Euro風の平滑化（ゆっくりした動きは強く、速い踏み込みは弱く均す）
+   4) 列の境界にヒステリシス（境目で判定がパタパタしない）
+   5) 映像自体も腰の中心が画面中央に来るよう逆方向へずらして安定させる */
 let camOn = false, landmarker = null;
-const footState = [{ lane: null, at: 0 }, { lane: null, at: 0 }];
+const footState = [
+  { lane: null, at: 0, smooth: null, pending: null, pendingCount: 0 },
+  { lane: null, at: 0, smooth: null, pending: null, pendingCount: 0 }
+];
+let hipSmooth = null, viewShift = { x: 0, y: 0 };
+
+function smoothValue(prev, value, dtMs) {
+  if (prev === null) return value;
+  const speed = Math.abs(value - prev) / Math.max(dtMs, 1) * 1000; // 1秒あたりの移動量
+  const cutoff = 1.2 + speed * 6;            // 速く動くほど追従、遅い揺れは強く均す
+  const alpha = 1 - Math.exp(-2 * Math.PI * cutoff * dtMs / 1000);
+  return prev + alpha * (value - prev);
+}
+function laneWithHysteresis(x, current) {
+  const m = 0.045; // 境界のあそび
+  if (current === 0) return x < 1 / 3 + m ? 0 : (x < 2 / 3 - m ? 1 : 2);
+  if (current === 2) return x > 2 / 3 - m ? 2 : (x > 1 / 3 + m ? 1 : 0);
+  if (current === 1) return x < 1 / 3 - m ? 0 : (x > 2 / 3 + m ? 2 : 1);
+  return x < 1 / 3 ? 0 : (x < 2 / 3 ? 1 : 2);
+}
 $("camera").addEventListener("click", async () => {
   if (camOn) { location.reload(); return; }
   $("msg").textContent = "カメラ起動中… 足元が映るように置いてね。";
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 },
+        frameRate: { ideal: 60 } }, audio: false
     });
+    // 端末が対応していればカメラ側の手ブレ補正も要求する（非対応でもエラーにしない）
+    try {
+      const track = stream.getVideoTracks()[0];
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      const adv = {};
+      if (caps.videoStabilizationMode) adv.videoStabilizationMode = "cinematic";
+      if (caps.focusMode && caps.focusMode.includes("continuous")) adv.focusMode = "continuous";
+      if (Object.keys(adv).length) await track.applyConstraints({ advanced: [adv] });
+    } catch (e) { /* 補正はソフトウェア側でも行う */ }
     const video = $("cam");
     video.srcObject = stream;
     video.style.display = "block";
@@ -276,28 +312,59 @@ $("camera").addEventListener("click", async () => {
   }
 });
 
+let lastDetectAt = 0;
 function detectLoop() {
   if (!camOn || !landmarker) return;
   const video = $("cam");
   if (video.readyState >= 2) {
-    const res = landmarker.detectForVideo(video, performance.now());
+    const now = performance.now();
+    const dt = lastDetectAt ? now - lastDetectAt : 16;
+    lastDetectAt = now;
+    const res = landmarker.detectForVideo(video, now);
     const lm = res && res.landmarks && res.landmarks[0];
-    if (lm && playing) {
-      // 左足=足首27/つま先31、右足=足首28/つま先32。鏡像表示に合わせてxを反転。
-      const feet = [
-        { x: 1 - (lm[27].x + lm[31].x) / 2 },
-        { x: 1 - (lm[28].x + lm[32].x) / 2 }
-      ];
-      const now = performance.now();
-      feet.forEach((f, i) => {
-        const lane = f.x < 1 / 3 ? 0 : (f.x < 2 / 3 ? 1 : 2);
-        const st = footState[i];
-        if (lane !== st.lane && now - st.at > 220) {
-          input(lane);
-          st.at = now;
-        }
-        st.lane = lane;
-      });
+    if (lm) {
+      // 腰(23,24)の中心と幅。鏡像表示に合わせてxを反転。
+      const hipX = 1 - (lm[23].x + lm[24].x) / 2;
+      const hipY = (lm[23].y + lm[24].y) / 2;
+      const hipW = Math.max(Math.abs(lm[23].x - lm[24].x), 0.05);
+      hipSmooth = hipSmooth === null
+        ? { x: hipX, y: hipY }
+        : { x: smoothValue(hipSmooth.x, hipX, dt), y: smoothValue(hipSmooth.y, hipY, dt) };
+
+      // 映像の安定化: 腰の中心のズレと逆方向へ映像をずらす（拡大してある分だけ動かせる）
+      const targetX = (0.5 - hipSmooth.x) * 46;
+      const targetY = (0.46 - hipSmooth.y) * 30;
+      viewShift.x += (targetX - viewShift.x) * 0.18;
+      viewShift.y += (targetY - viewShift.y) * 0.18;
+      const clamp = (v, m) => Math.max(-m, Math.min(m, v));
+      video.style.transform =
+        "translate(" + clamp(viewShift.x, 42).toFixed(1) + "px," +
+        clamp(viewShift.y, 28).toFixed(1) + "px) scaleX(-1) scale(1.12)";
+
+      if (playing) {
+        // 左足=足首27/つま先31、右足=足首28/つま先32。
+        // 腰中心からの相対位置を腰幅で割り、真ん中=0.5に置く。
+        // 係数0.16は「腰幅の約3倍の横移動で画面端まで」という感度。
+        const feet = [
+          1 - (lm[27].x + lm[31].x) / 2,
+          1 - (lm[28].x + lm[32].x) / 2
+        ].map((x) => 0.5 + (x - hipSmooth.x) / hipW * 0.16);
+        feet.forEach((rawX, i) => {
+          const st = footState[i];
+          st.smooth = smoothValue(st.smooth, rawX, dt);
+          const lane = laneWithHysteresis(st.smooth, st.lane);
+          // 2フレーム連続で同じ列に入ってから確定（単発のブレを捨てる）
+          if (lane === st.pending) st.pendingCount++;
+          else { st.pending = lane; st.pendingCount = 1; }
+          if (st.pendingCount >= 2 && lane !== st.lane && now - st.at > 220) {
+            input(lane);
+            st.at = now;
+            st.lane = lane;
+          } else if (st.pendingCount >= 2) {
+            st.lane = lane;
+          }
+        });
+      }
     }
   }
   requestAnimationFrame(detectLoop);
