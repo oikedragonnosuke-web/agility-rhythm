@@ -68,7 +68,7 @@
       <div><div id="score">0</div><div id="sub">タイミング 0 / 反応 0</div></div>
       <div id="combo"></div>
     </div>
-    <div id="msg">スマホを横にして、足元が映るように置いてね。カメラON→スタート。</div>
+    <div id="msg">カメラONにして、基準線（黄色いライン）に両足を揃えて立ってね。足を認識したら自動でスタート。</div>
     <div id="judge"></div>
     <div id="panel">
       <button class="ghost bpm" data-bpm="90">90</button>
@@ -76,7 +76,7 @@
       <button class="ghost bpm" data-bpm="130">130</button>
       <button class="ghost bpm" data-bpm="150">150</button>
       <button id="camera" class="ghost">カメラON</button>
-      <button id="start">スタート</button>
+      <button id="start">足認識待ち</button>
     </div>
   </div>
   <div id="rotate">スマホを横画面にしてね。<br>足元が映るように置くのがこのゲームの形。</div>
@@ -180,11 +180,6 @@ function input(lane) {
   renderHud();
 }
 
-laneEls.forEach((el, i) => el.addEventListener("pointerdown", (e) => { e.preventDefault(); input(i); }));
-window.addEventListener("keydown", (e) => {
-  const map = { ArrowLeft: 0, ArrowDown: 1, ArrowRight: 2, f: 0, g: 1, h: 2, j: 2 };
-  if (e.key in map) { e.preventDefault(); input(map[e.key]); }
-});
 
 function loop() {
   if (!playing) return;
@@ -224,10 +219,10 @@ function finish() {
   $("msg").textContent = "終了！ スコア " + score + " / 最大コンボ " + maxCombo +
     " / PERFECT " + counts.perfect + "・GOOD " + counts.good + "・MISS " + counts.miss +
     "。タイミング " + timingScore + "、反応 " + reactionScore + "。";
-  $("start").textContent = "もう一回";
+  $("start").textContent = "もう一回"; calibDone = false; calibFrames = 0;
 }
 
-$("start").addEventListener("click", async () => {
+async function startGame() {
   if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
   await audio.resume();
   chart.forEach((n) => { if (n.el) n.el.remove(); });
@@ -241,6 +236,11 @@ $("start").addEventListener("click", async () => {
   $("msg").textContent = "ノーツが黄色いラインに来た瞬間に、その列へ足を出して踏んで。ピンクは反応ノーツ。";
   cancelAnimationFrame(raf);
   loop();
+}
+$("start").addEventListener("click", () => {
+  $("msg").textContent = camOn
+    ? "基準線に両足を揃えて立ってね。足を認識したら自動でスタート。"
+    : "まずカメラONにして、基準線に両足を揃えて立ってね。";
 });
 
 /* カメラ判定: MediaPipe Pose Landmarker（無料・端末内処理）
@@ -312,7 +312,7 @@ $("camera").addEventListener("click", async () => {
   }
 });
 
-let lastDetectAt = 0;
+let lastDetectAt = 0, calibFrames = 0, calibDone = false;
 function detectLoop() {
   if (!camOn || !landmarker) return;
   const video = $("cam");
@@ -341,6 +341,25 @@ function detectLoop() {
         "translate(" + clamp(viewShift.x, 42).toFixed(1) + "px," +
         clamp(viewShift.y, 28).toFixed(1) + "px) scale(1.12)";
 
+      if (!playing && !calibDone) {
+        // 基準線キャリブレーション: 両足が揃って中央付近で安定したら開始
+        const lx = (lm[27].x + lm[31].x) / 2, rx = (lm[28].x + lm[32].x) / 2;
+        const center = (lx + rx) / 2, gap = Math.abs(lx - rx);
+        const vis = Math.min(lm[27].visibility ?? 1, lm[28].visibility ?? 1);
+        if (vis > 0.5 && gap < hipW * 1.6 && Math.abs(center - hipSmooth.x) < hipW * 0.9) {
+          calibFrames++;
+          $("msg").textContent = "足を認識中… そのまま揃えて立ってて（" +
+            Math.min(100, Math.round(calibFrames / 40 * 100)) + "%）";
+          if (calibFrames >= 40) {
+            calibDone = true;
+            $("msg").textContent = "足を認識した。スタート！";
+            startGame();
+          }
+        } else {
+          calibFrames = Math.max(0, calibFrames - 2);
+          $("msg").textContent = "基準線に両足を揃えて立ってね。足が見える位置まで下がって。";
+        }
+      }
       if (playing) {
         // 左足=足首27/つま先31、右足=足首28/つま先32。
         // 腰中心からの相対位置を腰幅で割り、真ん中=0.5に置く。
