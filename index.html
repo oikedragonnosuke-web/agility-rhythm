@@ -11,7 +11,7 @@
   #app { position: fixed; inset: 0; }
   #stage { position: absolute; inset: 0; overflow: hidden; background: #10141f; }
   #cam { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
-    transform: scaleX(-1) scale(1.12); opacity: .6; display: none; will-change: transform; }
+    transform: scale(1.12); opacity: .6; display: none; will-change: transform; }
   #lanes { position: absolute; inset: 0; display: flex; }
   .lane { flex: 1; position: relative; border-left: 1px solid rgba(255,255,255,.18);
     background: linear-gradient(to bottom, rgba(255,255,255,.02), rgba(255,255,255,.09));
@@ -323,8 +323,8 @@ function detectLoop() {
     const res = landmarker.detectForVideo(video, now);
     const lm = res && res.landmarks && res.landmarks[0];
     if (lm) {
-      // 腰(23,24)の中心と幅。鏡像表示に合わせてxを反転。
-      const hipX = 1 - (lm[23].x + lm[24].x) / 2;
+      // 腰(23,24)の中心と幅。
+      const hipX = (lm[23].x + lm[24].x) / 2;
       const hipY = (lm[23].y + lm[24].y) / 2;
       const hipW = Math.max(Math.abs(lm[23].x - lm[24].x), 0.05);
       hipSmooth = hipSmooth === null
@@ -339,15 +339,15 @@ function detectLoop() {
       const clamp = (v, m) => Math.max(-m, Math.min(m, v));
       video.style.transform =
         "translate(" + clamp(viewShift.x, 42).toFixed(1) + "px," +
-        clamp(viewShift.y, 28).toFixed(1) + "px) scaleX(-1) scale(1.12)";
+        clamp(viewShift.y, 28).toFixed(1) + "px) scale(1.12)";
 
       if (playing) {
         // 左足=足首27/つま先31、右足=足首28/つま先32。
         // 腰中心からの相対位置を腰幅で割り、真ん中=0.5に置く。
         // 係数0.16は「腰幅の約3倍の横移動で画面端まで」という感度。
         const feet = [
-          1 - (lm[27].x + lm[31].x) / 2,
-          1 - (lm[28].x + lm[32].x) / 2
+          (lm[27].x + lm[31].x) / 2,
+          (lm[28].x + lm[32].x) / 2
         ].map((x) => 0.5 + (x - hipSmooth.x) / hipW * 0.16);
         feet.forEach((rawX, i) => {
           const st = footState[i];
